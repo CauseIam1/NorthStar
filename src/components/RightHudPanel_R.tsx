@@ -1,0 +1,970 @@
+'use client'
+
+import { useState, useEffect, useMemo } from 'react'
+
+/** One manual-wallet swap payload from trading-myxrpl's durable store. */
+interface PendingPosition {
+  pairKey: string
+  sourceAsset: string
+  targetAsset: string
+  amount?: number
+  profitMultiplier?: number
+  peakRatio?: number
+  ageSeconds?: number
+  timestamp?: number
+  pushed?: boolean
+  xamanUuid?: string
+  signUrl?: string
+}
+
+/** One live tracked swap position from the Java MPT table via /api/mpt —
+ *  row-shape mirrors the Radar page's MptPosition (page.tsx), same upstream
+ *  the canvas circles read. 2026-10-21 right-drawer re-source. */
+interface MptLivePosition {
+  asset: string
+  issuer: string
+  balance: number
+  xrp_equivalent: number | null
+  entry_price_xrp: number | null
+  current_price_xrp: number | null
+  pnl_pct: number | null
+  pair_key?: string
+  state?: string
+  target_asset?: string
+  target_issuer?: string
+  wallet?: string
+  peak_ratio?: number
+  pullback_from_peak?: number
+  live_pool_depth?: number
+  // Latest Position legs (operator full-pile-reset ruling 2026-10-24):
+  // recv_amount = delivered target pile; spent_amount = source units the
+  // latest injection spent (0 on legacy rows until their next injection).
+  recv_amount?: number
+  spent_amount?: number
+}
+
+/** One flop-back watch run from GET /api/trading-bot/flipflop-status —
+ *  the FlipFlopEvaluator watch book (Bot-Page parity). Leg codes arrive in
+ *  wire form (40-hex for nonstandard tokens, plain 3-char/ASCII otherwise);
+ *  the join decodes them. 2026-11-05 drawer re-source. */
+interface FfeRun {
+  pairKey: string
+  armed?: boolean
+  grossProfitPercent?: number
+  runSwapCount?: number
+  runSpentCurrency?: string | null
+  runSpentAmount?: number
+  runRecvCurrency?: string | null
+  runRecvAmount?: number
+  reverseAmount?: number | null
+  reverseCurrency?: string | null
+}
+
+/** One advisory manual-book run from flipflop-status `manualBook.positions`
+ *  (Option A, 2026-11-05) — the READ-ONLY engine-truth TRADING_WALLET watch
+ *  (myxrpl ManualRotationEngine remains the sole manual-flop stager/ringer). */
+interface ManualRun {
+  pairKey: string
+  book?: 'TRADING_WALLET'
+  runSwapCount?: number
+  runSpentCurrency?: string | null
+  runSpentIssuer?: string | null
+  runSpentAmount?: number
+  runRecvCurrency?: string | null
+  runRecvIssuer?: string | null
+  runRecvAmount?: number
+}
+
+/** One canonical matrix row from GET /api/amm/positions (trading-myxrpl
+ *  asset_rotation_matrix LATEST rows) — the durable rotation-watch truth the
+ *  ManualRotationEngine re-arms from at boot (`principal > 0`). */
+interface MatrixRow {
+  pairKey: string
+  principal?: number
+  state?: string
+}
+
+/** "SOLO:rSOUL…4char" → "SOLO·…4char"; bare codes (XRP) pass through. */
+const fmtAsset = (code: string): string => {
+  if (!code) return '—'
+  const colon = code.indexOf(':')
+  const sepIdx = colon >= 0 ? colon : code.indexOf('|')
+  if (sepIdx < 0) return code
+  const cur = code.slice(0, sepIdx)
+  const issuer = code.slice(sepIdx + 1)
+  return issuer ? `${cur}·…${issuer.slice(-4)}` : cur
+}
+
+/** Grouped plain decimal — zero-padded expansion, never e-notation. */
+const fmtAmount = (n: unknown): string =>
+  typeof n === 'number' && Number.isFinite(n)
+    ? n.toLocaleString('en-US', { maximumFractionDigits: 6 })
+    : '—'
+
+/** Live age between 10s polls; falls back to the engine snapshot. */
+const fmtAge = (p: PendingPosition, nowMs: number): string => {
+  let secs: number | null = null
+  if (typeof p.timestamp === 'number' && p.timestamp > 0) {
+    const tsMs = p.timestamp < 1e12 ? p.timestamp * 1000 : p.timestamp
+    secs = Math.max(0, Math.floor((nowMs - tsMs) / 1000))
+  } else if (typeof p.ageSeconds === 'number' && p.ageSeconds >= 0) {
+    secs = p.ageSeconds
+  }
+  if (secs === null) return '—'
+  if (secs < 60) return `${secs}s`
+  const m = Math.floor(secs / 60)
+  const s = secs % 60
+  if (m < 60) return `${m}m${String(s).padStart(2, '0')}s`
+  const h = Math.floor(m / 60)
+  return `${h}h${String(m % 60).padStart(2, '0')}m`
+}
+
+/** Compose "CUR:issuer" → fmtAsset short form; bare codes (XRP) pass through. */
+const fmtPairLeg = (cur: string | undefined, iss: string | undefined | null): string =>
+  iss ? fmtAsset(`${cur ?? ''}:${iss}`) : fmtAsset(cur ?? '')
+
+// ── Engine-truth join helpers (2026-11-05 drawer re-source) ─────────────────
+
+/** 40-hex wire currency code → readable text — AssetWhitelist.readablePair
+ *  parity (2026-11-05 §29 spec): plain codes (XRP/SGB/404) pass through;
+ *  40-hex decodes byte-wise and strips zero padding ("24 54 52 55 4D 50" →
+ *  "$TRUMP"). Mirrors the Java hexToString idempotence. */
+const readableCode = (code: string): string => {
+  const t = (code ?? '').trim()
+  if (!/^[0-9A-Fa-f]{40}$/.test(t)) return t
+  let out = ''
+  for (let i = 0; i < 40; i += 2) {
+    out += String.fromCharCode(parseInt(t.slice(i, i + 2), 16))
+  }
+  return out.replace(/\u0000/g, '').trim() || t
+}
+
+/** Split any "CUR:issuer" / "CUR|issuer" compound (mirrors the page's
+ *  shortPairLeg defense); bare codes pass through. */
+const bareCode = (leg: string): string => {
+  const t = (leg ?? '').trim()
+  const colon = t.indexOf(':')
+  const sep = colon >= 0 ? colon : t.indexOf('|')
+  return sep >= 0 ? t.slice(0, sep) : t
+}
+
+/** Canonical engine join key — sanitized alnum, dash style; mirrors the
+ *  Java matrixRowKey convention ("$TRUMP" → "TRUMP", "SGB-XAH"). Case and
+ *  distinct tokens must survive (LEDGERGUY ≠ LedgerGirl, X ≠ XRP). */
+const canonKey = (leg: string): string =>
+  readableCode(bareCode(leg ?? '')).replace(/[^A-Za-z0-9]/g, '')
+
+/** flipflop wire pairKey "CODE-issuer→CODE-issuer" ("XRP-XRP") → canonical
+ *  "SRC-TGT"; unparseable → null (the run is skipped, never faked). */
+const ffeRunKey = (pairKey: string): string | null => {
+  const halves = (pairKey ?? '').split('→')
+  if (halves.length !== 2) return null
+  const src = canonKey((halves[0].split('-')[0] ?? '').trim())
+  const tgt = canonKey((halves[1].split('-')[0] ?? '').trim())
+  return src && tgt ? `${src}-${tgt}` : null
+}
+
+/** MPT tracked position → the canonical matrix row key of THIS row's
+ *  orientation (source = asset / spent leg → target_asset / held leg) —
+ *  the same orientation ManualRotationEngine.registerInjection seeds. */
+const matrixKeyOf = (p: { asset: string; target_asset?: string }): string =>
+  `${canonKey(p.asset)}-${canonKey(p.target_asset || p.asset)}`
+
+/** Signed 2dp percent; null-safe (unpriced / absent → '—'). */
+const fmtPct = (pct: number | null | undefined): string =>
+  typeof pct === 'number' && Number.isFinite(pct)
+    ? `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`
+    : '—'
+
+/** PnL color — unpriced rows render neutral slate, never a fake red
+ *  (mirrors the canvas' park-at-breakeven rule). */
+const pnlCls = (p: MptLivePosition): string => {
+  const pct = p.pnl_pct
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || !p.current_price_xrp) {
+    return 'text-zinc-500'
+  }
+  return pct > 0 ? 'text-emerald-400' : pct < 0 ? 'text-red-400' : 'text-zinc-500'
+}
+
+/** Compact price — plain decimals in-band, exponent at the extremes; 0/null → '—'. */
+const fmtPrice = (n: number | null | undefined): string => {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n === 0) return '—'
+  if (n >= 1e6 || n < 1e-4) return n.toExponential(3)
+  return n.toLocaleString('en-US', { maximumFractionDigits: 6 })
+}
+
+/** One optional prop: `topCircleCount` — the engine-true TOP-circle node
+ *  count (the Radar page's botNodeCount: unique non-empty pairKey runs
+ *  from /api/trading-bot/flipflop-status, same dedupe as the canvas TOP
+ *  circle). null/absent → the chip renders '--', never a fake number
+ *  (2026-10-26 honesty contract, matches the bottom-bar BOT badge). */
+export default function RightHudPanel({
+  topCircleCount,
+}: {
+  topCircleCount?: number | null
+}) {
+  // ── Queue Management & Execution State ───────────────────────────────────
+  const [isFlushing, setIsFlushing] = useState(false)
+  const [globalMute, setGlobalMute] = useState(false)
+
+  // Live pending-payload truth from the durable store on trading-myxrpl —
+  // drives the demoted Pending Signature Bay below; lifecycle is
+  // operator-controlled (bay clears via FLUSH or per-swap signing).
+  const [payloads, setPayloads] = useState<PendingPosition[]>([])
+  const pendingPayloads = payloads.length
+
+  // Live tracked-position truth from the Java MPT table via the /api/mpt
+  // proxy (trading-bot:8080/api/mpt/positions) — 2026-10-21 re-source: the
+  // panel's primary list mirrors the canvas circles' instrument. Feed-down
+  // keeps last-good data on screen and retries every 10s tick.
+  const [positions, setPositions] = useState<MptLivePosition[]>([])
+  const [positionFeedDown, setPositionFeedDown] = useState(false)
+
+  // Live FFE watch book (FlipFlopEvaluator runs, Bot-Page parity) — per-run
+  // legs, swap-back recipe and profit; 2026-11-05 drawer re-source.
+  const [ffeRuns, setFfeRuns] = useState<FfeRun[]>([])
+
+  // Advisory manual engine-watch runs (Option A, 2026-11-05): the READ-ONLY
+  // TRADING_WALLET book from the same flipflop-status payload (manualBook).
+  const [manualRuns, setManualRuns] = useState<ManualRun[]>([])
+
+  // Live matrix truth (existing /api/amm/positions proxy → trading-myxrpl
+  // asset_rotation_matrix LATEST rows): `principal > 0` is the durable
+  // rotation-watch set ManualRotationEngine picks up at boot.
+  const [matrixRows, setMatrixRows] = useState<MatrixRow[]>([])
+
+  // Book split per the 2026-10-20 Option-B attribution, LISTED IN FULL for
+  // both books (2026-11-05 operator ruling: "a list of all the active swaps
+  // the bot has" — the Oct-21 collapsed bot chip is retired). Each book
+  // sorts MOST-PROFITABLE-FIRST (pnl desc, as rendered); PARKED/unpriced
+  // rows dock last (neutral, never a fake red). The 2026-10-26 ruling is
+  // preserved in the bot section header: the ENGINE-TRUE TOP-circle number
+  // (`topCircleCount` prop, unique flipflop-status pairKey runs) rides
+  // beside the row count.
+  const pnlSortKey = (p: MptLivePosition): number =>
+    typeof p.pnl_pct === 'number' && Number.isFinite(p.pnl_pct) && p.current_price_xrp
+      ? p.pnl_pct
+      : -Infinity
+  const byPnlDesc = (a: MptLivePosition, b: MptLivePosition): number =>
+    pnlSortKey(b) - pnlSortKey(a)
+  const manualPositions = positions
+    .filter((p) => p.wallet === 'TRADING_WALLET')
+    .sort(byPnlDesc)
+  const botPositions = positions
+    .filter((p) => (p.wallet ?? 'MPT_RPN (legacy lock)') !== 'TRADING_WALLET')
+    .sort(byPnlDesc)
+
+  // FFE recipe join: canonical "SRC-TGT" from the wire pairKey → the run's
+  // exact legs + engine-true swap-back estimate. Best-effort — rows that
+  // don't join render book truth only (pile + PnL), never a fabricated recipe.
+  const ffeByKey = useMemo(() => {
+    const map = new Map<string, FfeRun>()
+    for (const run of ffeRuns) {
+      const key = ffeRunKey(run.pairKey)
+      if (key && !map.has(key)) map.set(key, run)
+    }
+    return map
+  }, [ffeRuns])
+
+  // Matrix watch join: a book row is WATCHED iff the ManualRotationEngine
+  // holds a matching dash-key pile row (principal > 0) in THIS row's own
+  // orientation — the durable watch that survives restarts and stages the
+  // flop payload. Rows without it (pre-Oct-21 injections, legacy book rows)
+  // render the amber NO-WATCH tag; re-injection through the portal is the
+  // sanctioned seeding path (LATEST-ON hardening, 2026-11-05).
+  const watchedKeys = useMemo(
+    () =>
+      new Set(matrixRows.filter((r) => (r.principal ?? 0) > 0).map((r) => (r.pairKey ?? '').trim())),
+    [matrixRows]
+  )
+
+  // Drift strip source: matrix piles NO book row covers in EITHER
+  // orientation (file-of-truth vs books really disagree). The matrix
+  // legitimately carries reciprocal pile rows (a flop's flip legs re-seed
+  // the opposite orientation — e.g. 404-TRUMP beside the book's $TRUMP/404),
+  // so orientation-agnostic matching is the honest strip join; the strict
+  // per-orientation call stays on the WATCHED/NO-WATCH dots above.
+  const unorderedKey = (key: string): string => {
+    const legs = key.split('-')
+    return legs.length === 2 ? legs.slice().sort().join('~') : key
+  }
+  const bookKeys = useMemo(
+    () => new Set(positions.map((p) => unorderedKey(matrixKeyOf(p)))),
+    [positions]
+  )
+  const unmatchedMatrixPiles = useMemo(
+    () =>
+      matrixRows.filter(
+        (r) => (r.principal ?? 0) > 0 && !bookKeys.has(unorderedKey((r.pairKey ?? '').trim()))
+      ),
+    [matrixRows, bookKeys]
+  )
+
+  // ── Advisory engine watch join (Option A, 2026-11-05) ──────────────────
+  // flipflop-status `manualBook.positions` = the TRADING_WALLET ledger-truth
+  // runs mirrored READ-ONLY from the FlipFlopEvaluator (the myxrpl
+  // ManualRotationEngine remains the sole manual-flop stager/ringer). Runs
+  // key by the canonical "SRC-TGT" of the run's own legs (spent→recv), so a
+  // manual-book MPT row's own orientation (matrixKeyOf) joins its engine
+  // watch when one exists — and runs WITHOUT a book counterpart surface in
+  // the amber strip below (engine sees a pile the books miss: drift truth).
+  const manualRunByKey = useMemo(() => {
+    const map = new Map<string, ManualRun>()
+    for (const run of manualRuns) {
+      const src = canonKey(run.runSpentCurrency ?? '')
+      const tgt = canonKey(run.runRecvCurrency ?? '')
+      if (src && tgt) map.set(`${src}-${tgt}`, run)
+    }
+    return map
+  }, [manualRuns])
+  const unbookedManualRuns = useMemo(
+    () =>
+      manualRunByKey.size === 0
+        ? []
+        : [...manualRunByKey.entries()].filter(
+            ([key]) => !bookKeys.has(unorderedKey(key))
+          ).map(([, run]) => run),
+    [manualRunByKey, bookKeys]
+  )
+
+  // Ticks once per second so position ages stay honest between polls.
+  const [nowTick, setNowTick] = useState(() => Date.now())
+
+  // ── Live truth sync: durable pending list + shared mute flag ────────────
+  // Polls trading-myxrpl through the thin dashboard proxies: GET
+  // /api/manual/pending re-reads the durable truth file every 10s, and the
+  // one-shot /api/shared/mute-state fetch reconciles the toggle with the
+  // bot-shared mute_state.json instead of local-only component state.
+  useEffect(() => {
+    const controller = new AbortController()
+    let cancelled = false
+
+    const sync = async () => {
+      try {
+        const res = await fetch('/api/manual/pending', {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (res.ok && !cancelled) {
+          const data = await res.json()
+          if (Array.isArray(data?.payloads)) {
+            setPayloads(data.payloads as PendingPosition[])
+          }
+        }
+      } catch {
+        // transient — next tick retries
+      }
+
+      // Live MPT books (same upstream the canvas circles read). The proxy
+      // answers 500 {positions: []} when trading-bot is unreachable.
+      try {
+        const mptRes = await fetch('/api/mpt', {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (mptRes.ok && !cancelled) {
+          const mptData = await mptRes.json()
+          if (Array.isArray(mptData?.positions)) {
+            setPositions(mptData.positions as MptLivePosition[])
+            setPositionFeedDown(false)
+          }
+        } else if (!cancelled) {
+          setPositionFeedDown(true)
+        }
+      } catch {
+        // transient — keep last-good positions; retry on the next tick
+        if (!cancelled) setPositionFeedDown(true)
+      }
+
+      // FFE watch book (Bot-Page parity): the FlipFlopEvaluator runs that
+      // drive the TOP circle — per-run legs + swap-back recipe the bot-book
+      // rows join (best-effort; unjoined rows render book truth only).
+      try {
+        const ffRes = await fetch('/api/trading-bot/flipflop-status', {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (ffRes.ok && !cancelled) {
+          const ffData = await ffRes.json()
+          if (Array.isArray(ffData?.positions)) {
+            setFfeRuns(ffData.positions as FfeRun[])
+          }
+          if (ffData?.manualBook && Array.isArray(ffData.manualBook.positions)) {
+            setManualRuns(ffData.manualBook.positions as ManualRun[])
+          } else if (!cancelled) {
+            setManualRuns([])
+          }
+        }
+      } catch {
+        // transient — keep last-good runs; retry on the next tick
+      }
+
+      // Matrix watch truth (existing /api/amm/positions proxy →
+      // trading-myxrpl asset_rotation_matrix LATEST rows): principal > 0 is
+      // the durable rotation-watch set ManualRotationEngine re-arms from.
+      try {
+        const mxRes = await fetch('/api/amm/positions', {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (mxRes.ok && !cancelled) {
+          const mxData = await mxRes.json()
+          if (Array.isArray(mxData?.positions)) {
+            setMatrixRows(mxData.positions as MatrixRow[])
+          }
+        }
+      } catch {
+        // transient — keep last-good matrix rows; retry on the next tick
+      }
+    }
+
+    ;(async () => {
+      try {
+        const res = await fetch('/api/shared/mute-state', {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (res.ok && !cancelled) {
+          const data = await res.json()
+          if (typeof data?.isMuted === 'boolean') setGlobalMute(data.isMuted)
+        }
+      } catch {
+        // mute flag stays false on failure
+      }
+    })()
+
+    sync()
+    const timer = setInterval(sync, 10_000)
+    const tick = setInterval(() => setNowTick(Date.now()), 1_000)
+
+    return () => {
+      cancelled = true
+      controller.abort()
+      clearInterval(timer)
+      clearInterval(tick)
+    }
+  }, [])
+
+  // ── Flush the Payload Bay ────────────────────────────────────────────────
+  const handleFlushXamanQueue = async () => {
+    setIsFlushing(true)
+    try {
+      const res = await fetch('/api/xaman/flush-pending', { method: 'POST' })
+      if (res.ok) {
+        setPayloads([])
+      }
+    } catch {
+      // Handle error gracefully
+    } finally {
+      setTimeout(() => setIsFlushing(false), 1000)
+    }
+  }
+
+  // ── Toggle Global Mute ───────────────────────────────────────────────────
+  const handleToggleMute = async () => {
+    const nextState = !globalMute
+    setGlobalMute(nextState)
+    try {
+      await fetch('/api/shared/mute-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ muted: nextState }),
+      })
+    } catch {
+      setGlobalMute(!nextState)
+    }
+  }
+
+  // ── Render ─────────────────────────────────────────────────────────────
+  return (
+    <div className="flex flex-col gap-3 h-full overflow-y-auto pl-1
+                    scrollbar-thin scrollbar-thumb-zinc-800 scrollbar-track-transparent">
+      
+      {/* ── Header ──────────────────────────────────────────────────────── */}
+      <div className="flex items-center gap-2 px-1 pt-1 mb-1">
+        <div className="w-1.5 h-1.5 rounded-full bg-cyan-400
+                        shadow-[0_0_6px_rgba(34,211,238,0.5)]" />
+        <span className="text-[11px] font-mono text-cyan-400/80
+                         tracking-[0.15em] uppercase">
+          Position Monitor · TRADING_WALLET
+        </span>
+      </div>
+
+      {/* ── Active Swap Positions (live MPT books) ────────────────────────
+          2026-10-21 re-source (operator ruling): the primary list reads the
+          same upstream the canvas circles read — GET /api/mpt → the Java MPT
+          tracked-position table. 2026-11-05 drawer upgrade: BOTH books list
+          in full (manual = BOTTOM-circle mirror; bot = TOP-circle mirror),
+          each MOST-PROFITABLE-FIRST; every row carries the matrix
+          WATCHED/NO-WATCH dot (asset_rotation_matrix, principal > 0 — the
+          durable rotation-watch truth) and the FFE swap-back recipe when the
+          watch run joins. The staged Xaman bay stays demoted below. */}
+      <div className="bg-zinc-950/70 border border-zinc-800/50 rounded-lg p-3">
+        <div className="flex items-center justify-between border-b border-zinc-800/60 pb-2">
+          <span className="text-[11px] font-mono text-cyan-400 tracking-wider uppercase font-semibold">
+            Active Swap Positions
+          </span>
+          <span className={`text-[12px] font-mono tabular-nums font-bold ${
+            positions.length > 0 ? 'text-cyan-400' : 'text-zinc-600'
+          }`}>
+            {positions.length}
+          </span>
+        </div>
+
+        {positions.length === 0 ? (
+          <div className="py-5 text-center space-y-1">
+            <div className="text-[11px] font-mono text-zinc-500 tracking-[0.2em] uppercase">
+              {positionFeedDown ? '⟲ Feed Retry' : '◇ No Tracked Positions'}
+            </div>
+            <div className="text-[9px] font-mono text-zinc-600 leading-relaxed">
+              {positionFeedDown
+                ? 'MPT feed unreachable — last-good retained, retrying every 10s.'
+                : 'The Java MPT table holds no tracked swap positions yet.'}
+            </div>
+          </div>
+        ) : (
+          <div className="mt-2 space-y-2">
+            {/* Manual book — BOTTOM-circle mirror */}
+            <div className="flex items-center justify-between pt-0.5">
+              <span className="text-[9px] font-mono text-cyan-500/90 tracking-[0.15em] uppercase">
+                Manual Wallet · TRADING_WALLET
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-cyan-400 font-bold">
+                {manualPositions.length}
+              </span>
+            </div>
+            {manualPositions.map((p, i) => {
+              const key = p.pair_key ?? `${p.asset}-${i}`
+              const unpriced = !p.current_price_xrp
+              // Latest Position / Reverse position math (2026-10-24
+              // full-pile-reset ruling): the tracked price is target-per-source
+              // (recv-per-spent) ⇒ reverse = recv ÷ current. The spend is ONLY
+              // the stored spent_amount — deriving it from a legacy entry ratio
+              // would print garbage on pre-reset rows (blended anchor ≠ the
+              // latest swap's ratio); those render "spend not recorded".
+              const latestRecv = p.recv_amount ?? 0
+              const latestSpent = p.spent_amount ?? 0
+              const reverseAt = latestRecv > 0 && p.current_price_xrp
+                ? latestRecv / p.current_price_xrp
+                : 0
+              const reversePct = reverseAt > 0 && latestSpent > 0
+                ? ((reverseAt - latestSpent) / latestSpent) * 100
+                : null
+              const toGo = reverseAt > 0 && latestSpent > 0
+                ? ((reverseAt - latestSpent * 1.2) / (latestSpent * 1.2)) * 100
+                : null
+              const stateLabel = unpriced
+                ? 'UNPRICED'
+                : (p.state ?? 'ACTIVE').toUpperCase()
+              const chipCls = unpriced
+                ? 'text-zinc-400 bg-zinc-800/60 border-zinc-700/60'
+                : p.state === 'TACTICAL_OVERRIDE'
+                  ? 'text-amber-400 bg-amber-950/30 border-amber-900/50'
+                  : p.state === 'DRAWDOWN'
+                    ? 'text-red-400 bg-red-950/30 border-red-900/50'
+                    : 'text-cyan-400 bg-cyan-950/40 border-cyan-900/50'
+              const watched = watchedKeys.has(matrixKeyOf(p))
+              return (
+                <div key={key} className="bg-zinc-900/60 border border-zinc-800/60 rounded p-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-zinc-200 truncate">
+                      {fmtPairLeg(p.asset, p.issuer)} <span className="text-zinc-600">→</span> {fmtPairLeg(p.target_asset ?? '', p.target_issuer ?? '')}
+                    </span>
+                    <span className={`shrink-0 text-[11px] font-mono tabular-nums font-bold ${pnlCls(p)}`}>
+                      {fmtPct(p.pnl_pct)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[9px] font-mono">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`shrink-0 px-1.5 py-0.5 rounded border ${chipCls}`}>
+                        {stateLabel}
+                      </span>
+                      {/* Matrix watch truth (2026-11-05): emerald = the
+                          ManualRotationEngine holds THIS pile's dash-key
+                          row (principal > 0) — restart-durable; amber =
+                          no matrix pile in this orientation (pre-Oct-21
+                          injection / legacy row) — re-inject to seed. */}
+                      <span
+                        className={`shrink-0 tracking-[0.1em] ${watched ? 'text-emerald-500' : 'text-amber-500'}`}
+                        title={
+                          watched
+                            ? 'Rotation watch armed in asset_rotation_matrix (principal > 0) — survives restarts, stages the flop payload'
+                            : 'No matrix pile in this orientation — restart drops flop staging; re-inject to seed'
+                        }
+                      >
+                        {watched ? '● WATCHED' : '◌ NO WATCH'}
+                      </span>
+                    </div>
+                    <span className="text-zinc-500 tabular-nums truncate">
+                      {fmtPrice(p.entry_price_xrp)} <span className="text-zinc-700">→</span> {fmtPrice(p.current_price_xrp)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[9px] font-mono text-zinc-600">
+                    <span className="tabular-nums">pile {fmtAmount(p.xrp_equivalent)} XRP</span>
+                    <span className="truncate max-w-[60%]">{p.pair_key}</span>
+                  </div>
+
+                  {/* ── Latest Position / Reverse position (2026-10-24
+                      full-pile-reset ruling): the pair's latest injected
+                      swap legs + the flip-back pile at the live ratio vs
+                      the injected spend (+20% swap-back bar). Legacy rows
+                      without recorded pile legs skip. */}
+                  {latestRecv > 0 && (
+                    <div className="rounded border border-zinc-800/60 bg-zinc-950/60 px-1.5 py-1 space-y-0.5 text-[9px] font-mono">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 tracking-[0.12em] uppercase">Latest Position</span>
+                        <span className="tabular-nums text-cyan-300 truncate">
+                          {latestSpent > 0
+                            ? `${fmtAmount(latestSpent)} ${p.asset} `
+                            : ''}
+                          <span className="text-zinc-700">→</span> {fmtAmount(latestRecv)} {p.target_asset ?? ''}
+                          {latestSpent <= 0 && <span className="text-zinc-600"> · spend not recorded</span>}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 tracking-[0.12em] uppercase">Reverse position</span>
+                        <span className={`tabular-nums font-bold ${reversePct == null ? 'text-zinc-500' : reversePct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {fmtAmount(reverseAt)} {p.asset}
+                          {reversePct != null ? ` (${reversePct >= 0 ? '+' : ''}${reversePct.toFixed(2)}%)` : ''}
+                        </span>
+                      </div>
+                      {latestSpent > 0 && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-zinc-500 tracking-[0.12em] uppercase">Swap-back target</span>
+                          <span className="tabular-nums text-zinc-400">
+                            ≥ {fmtAmount(latestSpent * 1.2)} {p.asset} (+20%)
+                            {toGo != null ? ` · ${toGo >= 0 ? '+' : ''}${toGo.toFixed(1)}%` : ''}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {manualPositions.length === 0 && (
+              <div className="py-2 text-center text-[9px] font-mono text-zinc-600 leading-relaxed">
+                No manual-wallet positions — inject a swap to grow the pile.
+              </div>
+            )}
+
+            {/* Advisory engine-watch strip (Option A, 2026-11-05): TRADING_WALLET
+                ledger-truth runs the FlipFlopEvaluator mirrors READ-ONLY from
+                /api/trading-bot/flipflop-status manualBook — the pile the myxrpl
+                ManualRotationEngine is actively watching/flop-ringing. ONLY runs
+                with NO manual-book row list here (rows the books cover stay in
+                the priced list above) — drift truth, never a duplicate row. */}
+            {unbookedManualRuns.length > 0 && (
+              <div className="pt-2 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[9px] font-mono text-amber-400/90 tracking-[0.15em] uppercase">
+                    Engine Watch · advisory
+                  </span>
+                  <span className="text-[10px] font-mono tabular-nums text-amber-300 font-bold">
+                    {unbookedManualRuns.length}
+                  </span>
+                </div>
+                {unbookedManualRuns.map((run) => (
+                  <div key={run.pairKey} className="bg-amber-950/10 border border-amber-900/40 rounded p-2 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-mono text-zinc-200 truncate">
+                        {fmtPairLeg(run.runSpentCurrency ?? '', run.runSpentIssuer ?? '')}
+                        {' '}→ {' '}
+                        {fmtPairLeg(run.runRecvCurrency ?? '', run.runRecvIssuer ?? '')}
+                      </span>
+                      <span className="shrink-0 text-[9px] font-mono text-amber-400 tracking-wider">
+                        WATCH
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-500 tracking-[0.12em] uppercase">Pile held (engine truth)</span>
+                      <span className="tabular-nums text-zinc-300">
+                        {fmtAmount(run.runRecvAmount)} {canonKey(run.runRecvCurrency ?? '') || '—'}
+                        {typeof run.runSwapCount === 'number' && run.runSwapCount > 0
+                          ? ` · ${run.runSwapCount}-swap run`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-500 tracking-[0.12em] uppercase">Watch</span>
+                      <span className="text-[9px] font-mono text-zinc-500 text-right leading-tight">
+                        myxrpl rotation engine · flop rings Gotify · QR 5 min
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Bot book — TOP-circle instrument, LISTED IN FULL (2026-11-05
+                operator ruling: "a list of all the active swaps the bot has";
+                Oct-21 collapsed chip retired, Oct-26 engine-true count kept
+                in the header). Rows sort most-profitable-first (same
+                comparator as the manual book) and join the FFE watch book
+                for the swap-back recipe when a run is tracked. */}
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[9px] font-mono text-violet-400/90 tracking-[0.15em] uppercase">
+                Bot Book · MPT_RPN
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-violet-300 font-bold">
+                {botPositions.length} rows · {topCircleCount ?? '--'} on TOP circle
+              </span>
+            </div>
+            {botPositions.map((p, i) => {
+              const key = p.pair_key ?? `${p.asset}-bot-${i}`
+              const unpriced = !p.current_price_xrp
+              const rowKey = matrixKeyOf(p)
+              const ffeRun = ffeByKey.get(rowKey) ?? null
+              const watched = watchedKeys.has(rowKey)
+              const profit = ffeRun?.grossProfitPercent
+              const stateLabel = unpriced
+                ? 'UNPRICED'
+                : (p.state ?? 'ACTIVE').toUpperCase()
+              const chipCls = unpriced
+                ? 'text-zinc-400 bg-zinc-800/60 border-zinc-700/60'
+                : p.state === 'TACTICAL_OVERRIDE'
+                  ? 'text-amber-400 bg-amber-950/30 border-amber-900/50'
+                  : p.state === 'DRAWDOWN'
+                    ? 'text-red-400 bg-red-950/30 border-red-900/50'
+                    : 'text-cyan-400 bg-cyan-950/40 border-cyan-900/50'
+              return (
+                <div key={key} className="bg-zinc-900/60 border border-zinc-800/60 rounded p-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-zinc-200 truncate">
+                      {fmtPairLeg(p.asset, p.issuer)} <span className="text-zinc-600">→</span> {fmtPairLeg(p.target_asset ?? '', p.target_issuer ?? '')}
+                    </span>
+                    <span className={`shrink-0 text-[11px] font-mono tabular-nums font-bold ${pnlCls(p)}`}>
+                      {fmtPct(p.pnl_pct)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[9px] font-mono">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`shrink-0 px-1.5 py-0.5 rounded border ${chipCls}`}>
+                        {stateLabel}
+                      </span>
+                      {/* Matrix watch truth (2026-11-05) — same contract as
+                          the manual rows: emerald = durable rotation watch
+                          armed (principal > 0, this orientation); amber =
+                          re-inject to seed. */}
+                      <span
+                        className={`shrink-0 tracking-[0.1em] ${watched ? 'text-emerald-500' : 'text-amber-500'}`}
+                        title={
+                          watched
+                            ? 'Rotation watch armed in asset_rotation_matrix (principal > 0) — survives restarts, stages the flop payload'
+                            : 'No matrix pile in this orientation — restart drops flop staging; re-inject to seed'
+                        }
+                      >
+                        {watched ? '● WATCHED' : '◌ NO WATCH'}
+                      </span>
+                    </div>
+                    <span className="text-zinc-500 tabular-nums truncate">
+                      {fmtPrice(p.entry_price_xrp)} <span className="text-zinc-700">→</span> {fmtPrice(p.current_price_xrp)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[9px] font-mono text-zinc-600">
+                    <span className="tabular-nums">
+                      pile {fmtAmount(p.xrp_equivalent)} XRP<span className="text-zinc-800"> · book {p.wallet ?? 'MPT_RPN'}</span>
+                    </span>
+                    <span className="truncate max-w-[60%]">{p.pair_key}</span>
+                  </div>
+
+                  {/* ── FFE watch recipe (2026-11-05): the joined run's exact
+                      legs + the engine-true swap-back estimate ("how much of
+                      which asset → into which", injection-portal readable).
+                      Best-effort: no joined run → book truth only. */}
+                  {ffeRun && ((ffeRun.runRecvAmount ?? 0) > 0 || (ffeRun.reverseAmount ?? 0) > 0) && (
+                    <div className="rounded border border-violet-900/40 bg-violet-950/20 px-1.5 py-1 space-y-0.5 text-[9px] font-mono">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 tracking-[0.12em] uppercase">
+                          FFE RUN{ffeRun.runSwapCount != null && ffeRun.runSwapCount > 1 ? ` ×${ffeRun.runSwapCount}` : ''}
+                        </span>
+                        <span className="truncate tabular-nums text-cyan-300">
+                          {(ffeRun.runRecvAmount ?? 0) > 0
+                            ? `${fmtAmount(ffeRun.runRecvAmount)} ${readableCode(ffeRun.runRecvCurrency ?? '')} held`
+                            : '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 tracking-[0.12em] uppercase">
+                          {ffeRun.armed ? 'Flop ready — swap back' : 'Swap back @ live ratio'}
+                        </span>
+                        <span className="truncate tabular-nums font-bold text-violet-300">
+                          {(ffeRun.reverseAmount ?? 0) > 0
+                            ? `≈ ${fmtAmount(ffeRun.reverseAmount)} ${readableCode(ffeRun.reverseCurrency ?? '')}`
+                            : '—'}
+                          {typeof profit === 'number' && Number.isFinite(profit)
+                            ? ` (${profit >= 0 ? '+' : ''}${profit.toFixed(2)}%)`
+                            : ''}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {botPositions.length === 0 && (
+              <div className="py-2 text-center text-[9px] font-mono text-zinc-600 leading-relaxed">
+                No bot-book positions tracked yet.
+              </div>
+            )}
+
+            {/* Matrix-truth drift strip (2026-11-05): renders only when the
+                watch file (asset_rotation_matrix) and the MPT books actually
+                disagree — zero fabricated warnings, same honesty contract as
+                the circles. */}
+            {unmatchedMatrixPiles.length > 0 && (
+              <div className="rounded border border-red-900/50 bg-red-950/20 px-2 py-1.5 text-[9px] font-mono text-red-300 leading-relaxed">
+                ⚠ {unmatchedMatrixPiles.length} matrix pile{unmatchedMatrixPiles.length === 1 ? '' : 's'} not on any book row: {unmatchedMatrixPiles.map((r) => r.pairKey).join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {/* ── Pending Signature Bay (staged Xaman payloads, demoted 2026-10-21) ── */}
+      <div className="bg-zinc-950/70 border border-zinc-800/50 rounded-lg p-3">
+        <div className="flex items-center justify-between border-b border-zinc-800/60 pb-2">
+          <span className="text-[11px] font-mono text-amber-400/90 tracking-wider uppercase font-semibold">
+            Pending Signature Bay
+          </span>
+          <span className={`text-[12px] font-mono tabular-nums font-bold ${
+            pendingPayloads > 0 ? 'text-amber-400 animate-pulse' : 'text-zinc-600'
+          }`}>
+            {pendingPayloads}
+          </span>
+        </div>
+
+        {pendingPayloads === 0 ? (
+          <div className="py-5 text-center space-y-1">
+            <div className="text-[11px] font-mono text-zinc-500 tracking-[0.2em] uppercase">
+              ◇ Bay Clear
+            </div>
+            <div className="text-[9px] font-mono text-zinc-600 leading-relaxed">
+              No manual wallet swaps awaiting signature.<br />
+              Stage one with ⊕ INJECT SWAP on the left HUD.
+            </div>
+          </div>
+        ) : (
+          <div className="mt-2 space-y-2">
+            {payloads.map((p, i) => {
+              const key = p.xamanUuid ?? `${p.pairKey}-${i}`
+              const liveAge = fmtAge(p, nowTick)
+              return (
+                <div key={key} className="bg-zinc-900/60 border border-zinc-800/60 rounded p-2 space-y-1.5">
+                  {/* Direction + delivery status */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-zinc-200 truncate">
+                      {fmtAsset(p.sourceAsset)} <span className="text-zinc-600">→</span> {fmtAsset(p.targetAsset)}
+                    </span>
+                    {p.pushed ? (
+                      <span className="shrink-0 text-[9px] font-mono text-cyan-400 bg-cyan-950/40 border border-cyan-900/50 px-1.5 py-0.5 rounded">
+                        PUSHED
+                      </span>
+                    ) : (
+                      <span className="shrink-0 text-[9px] font-mono text-amber-400 bg-amber-950/30 border border-amber-900/50 px-1.5 py-0.5 rounded">
+                        IMPORT
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Amount + engine metrics */}
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-cyan-400 tabular-nums">{fmtAmount(p.amount)}</span>
+                    <span className="text-zinc-500 tabular-nums">
+                      {typeof p.profitMultiplier === 'number' ? `×${p.profitMultiplier.toFixed(3)}` : '×—'}
+                      {' · peak '}
+                      {typeof p.peakRatio === 'number' ? p.peakRatio.toFixed(2) : '—'}
+                    </span>
+                  </div>
+
+                  {/* Live age + pair key */}
+                  <div className="flex items-center justify-between text-[9px] font-mono text-zinc-600">
+                    <span className="tabular-nums">age {liveAge}</span>
+                    <span className="truncate max-w-[60%]">{p.pairKey}</span>
+                  </div>
+
+                  {/* Signature handoff (Xaman-push mode only) */}
+                  {p.signUrl && (
+                    <a
+                      href={p.signUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="block text-center text-[10px] font-mono text-cyan-400 hover:text-cyan-300
+                                 bg-cyan-950/40 border border-cyan-900/50 hover:border-cyan-700/70
+                                 rounded py-1 tracking-wider transition-colors"
+                    >
+                      OPEN SIGN PROMPT →
+                    </a>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* ── Xaman Queue Management ──────────────────────────────────────── */}
+      <div className="bg-zinc-950/70 border border-zinc-800/50 rounded-lg p-3 space-y-4">
+        <div className="flex items-center justify-between border-b border-zinc-800/60 pb-2">
+          <span className="text-[11px] font-mono text-amber-400/90 tracking-wider uppercase font-semibold">
+            Bay Controls
+          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[9px] font-mono text-zinc-500">PENDING:</span>
+            <span className={`text-[12px] font-mono tabular-nums font-bold ${pendingPayloads > 0 ? 'text-amber-400 animate-pulse' : 'text-zinc-600'}`}>
+              {pendingPayloads}
+            </span>
+          </div>
+        </div>
+
+        {/* Global Mute Toggle */}
+        <label className="flex items-center justify-between cursor-pointer group">
+          <div>
+            <span className="block text-[11px] font-mono text-zinc-300 group-hover:text-zinc-200 transition-colors">
+              Global Push Mute
+            </span>
+            <span className="block text-[9px] font-mono text-zinc-600 mt-0.5 max-w-[140px] leading-tight">
+              Suppress automated mobile alerts. Audit log continues silently.
+            </span>
+          </div>
+          <button
+            onClick={handleToggleMute}
+            className={`relative w-9 h-4.5 rounded-full transition-all duration-300 ${
+              globalMute ? 'bg-red-900/80 border border-red-700 shadow-[0_0_8px_rgba(185,28,28,0.5)]' : 'bg-zinc-800 border border-zinc-700'
+            }`}
+          >
+            <span
+              className={`absolute top-[1px] w-3.5 h-3.5 rounded-full bg-zinc-200 transition-transform duration-300 ${
+                globalMute ? 'translate-x-[18px]' : 'translate-x-[1px]'
+              }`}
+            />
+          </button>
+        </label>
+
+        {/* Flush Xaman Queue Button */}
+        <div className="pt-2">
+          <button
+            onClick={handleFlushXamanQueue}
+            disabled={isFlushing || pendingPayloads === 0}
+            className="w-full py-2 bg-amber-950/30 border border-amber-900/50 hover:bg-amber-900/40 hover:border-amber-700/70 text-amber-400 text-[10px] font-mono rounded tracking-wider transition-all disabled:opacity-30 disabled:cursor-not-allowed group"
+          >
+            {isFlushing ? (
+              <span className="animate-pulse">FLUSHING QUEUE...</span>
+            ) : (
+              <span className="flex items-center justify-center gap-1.5">
+                <span className="group-hover:-rotate-180 transition-transform duration-500">⟳</span>
+                FLUSH ALL POSITIONS
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* ── Footer note ─────────────────────────────────────────────────── */}
+      <div className="mt-auto pt-2 px-1 pb-4">
+        <p className="text-[9px] font-mono text-zinc-600 leading-relaxed text-right">
+          TRADING_WALLET_ADDRESS active. Awaiting operator payload consensus.
+        </p>
+      </div>
+    </div>
+  )
+}
