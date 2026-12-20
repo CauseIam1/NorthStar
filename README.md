@@ -372,7 +372,7 @@ Two phone-side profiles with identical keys and `AllowedIPs = 10.20.30.0/24, 192
 | Profile | Endpoint | Valid when |
 |---|---|---|
 | `rich-lan` | `192.168.50.51:51820` | Phone on home WiFi (direct LAN path — preferred at home, no hairpin detour) |
-| `rich-cell` | `64.118.255.235:51820` | Phone off-WiFi (host port-forward). **Also healthy on home WiFi via router hairpin NAT** — re-verified 2026-10-03, superseding the earlier "hairpin disabled / black hole" read: re-handshook within seconds of the phone switching to WiFi, peer endpoint arrives as router-SNAT `192.168.50.1:48189`, tunnel ping 3/3 0% loss, gateway logging `Identity override: user_id='rich'` heartbeats |
+| `rich-cell` | `64.119.235.235:51820` | Phone off-WiFi (host port-forward). **Also healthy on home WiFi via router hairpin NAT** — re-verified 2026-10-03, superseding the earlier "hairpin disabled / black hole" read: re-handshook within seconds of the phone switching to WiFi, peer endpoint arrives as router-SNAT `192.168.50.1:48189`, tunnel ping 3/3 0% loss, gateway logging `Identity override: user_id='rich'` heartbeats |
 
 - Phone: Red Magic 9 Pro, WLAN `192.168.50.42` (static), tunnel IP `10.20.30.3`. Matt's phone: `192.168.50.123` (static-lease moved from .98, Oct 25 2026 — .98 retired) / `10.20.30.2`.
 - The active tunnel belongs to the **official WireGuard app (`com.wireguard.android`)** — the zaneschepke autotunnel fork is installed but its tunnel list is empty; all import/toggle/diagnostic actions must target `com.wireguard.android`.
